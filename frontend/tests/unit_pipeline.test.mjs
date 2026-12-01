@@ -468,3 +468,84 @@ test('Unit 12: Successful purchase redirect, failed purchase rejection, license 
   assert.equal(activeProjectSnapshot.selectedJobId, 'job_user_upload_1');
   assert.equal(activeProjectSnapshot.userAlphaMaskSum, 48200);
 });
+
+test('Unit 13: Bounded batch queue, LRU engine cache eviction, canvas disposal & throttled progress', async () => {
+  const bp = await import('../src/lib/batchPipeline.js');
+
+  // 1. Bounded concurrency enforcement + per-item error isolation
+  let active = 0;
+  let maxConcurrent = 0;
+  const errors = [];
+  const items = Array.from({ length: 12 }, (_, i) => i);
+
+  await bp.runBoundedQueue(
+    items,
+    async (item) => {
+      active++;
+      if (active > maxConcurrent) maxConcurrent = active;
+      await new Promise((r) => setTimeout(r, 4));
+      if (item === 5) {
+        active--;
+        throw new Error('corrupt_item_5');
+      }
+      active--;
+      return item * 2;
+    },
+    {
+      concurrency: 2,
+      onItemError: (err, item) => errors.push({ item, msg: err.message })
+    }
+  );
+  assert.ok(maxConcurrent <= 2, `Concurrency exceeded limit: ${maxConcurrent}`);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].item, 5);
+
+  // 2. Cancellation stops remaining queued items cleanly
+  let processedBeforeCancel = 0;
+  await bp.runBoundedQueue(
+    Array.from({ length: 20 }, (_, i) => i),
+    async () => {
+      processedBeforeCancel++;
+      await new Promise((r) => setTimeout(r, 2));
+    },
+    {
+      concurrency: 1,
+      shouldCancel: () => processedBeforeCancel >= 3
+    }
+  );
+  assert.equal(processedBeforeCancel, 3);
+
+  // 3. LRU Engine Cache evicts oldest non-pinned item and zeroes its canvas + nulls typed arrays
+  const lru = bp.createEngineLruCache(2);
+  const makeFakeCache = (w, h) => ({
+    subjectCanvas: { width: w, height: h },
+    origRgba: new Uint8ClampedArray(16),
+    autoAlphaMask: new Uint8ClampedArray(4),
+    userAlphaMask: new Uint8ClampedArray(4)
+  });
+
+  const c1 = makeFakeCache(1600, 1200);
+  const c2 = makeFakeCache(1600, 1200);
+  const c3 = makeFakeCache(1600, 1200);
+  lru.set('job_1', c1);
+  lru.pin('job_1');
+  lru.set('job_2', c2);
+  lru.set('job_3', c3); // Must evict job_2 (not pinned job_1!)
+
+  assert.equal(lru.size(), 2);
+  assert.ok(lru.get('job_1'), 'Pinned job_1 must remain cached');
+  assert.equal(lru.get('job_2'), null, 'Unpinned job_2 must be evicted');
+  assert.equal(c2.subjectCanvas, null, 'Evicted engineCache must release subjectCanvas');
+  assert.equal(c2.origRgba, null, 'Evicted engineCache must release origRgba');
+  assert.ok(lru.get('job_3'), 'Newest job_3 must remain cached');
+
+  // 4. Throttled progress callback suppresses intermediate bursts
+  const calls = [];
+  const throttled = bp.createThrottledCallback((v) => calls.push(v), 60);
+  throttled('msg1');
+  throttled('msg2');
+  throttled('msg3');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], 'msg1');
+  throttled.cancel();
+});

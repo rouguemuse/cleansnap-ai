@@ -13,16 +13,77 @@ import * as ort from 'onnxruntime-web';
 ort.env.wasm.numThreads = 1;
 
 let cachedOrtSession = null;
+let cachedOrtSessionPromise = null;
+let serverSegmentChecked = false;
+let serverSegmentAvailable = false;
+
+let segWorkerInstance = null;
+let segWorkerFailed = false;
+let segWorkerMsgId = 0;
+const segWorkerPending = new Map();
+
+function getSegmentationWorker() {
+  if (segWorkerFailed || typeof Worker === 'undefined') return null;
+  if (segWorkerInstance) return segWorkerInstance;
+  try {
+    const worker = new Worker(new URL('../workers/segmentation.worker.js', import.meta.url), {
+      type: 'module'
+    });
+    worker.onmessage = (event) => {
+      const { id, ok, error, ...rest } = event.data || {};
+      const entry = segWorkerPending.get(id);
+      if (!entry) return;
+      segWorkerPending.delete(id);
+      if (ok) entry.resolve(rest);
+      else entry.reject(new Error(error || 'Worker segmentation failed'));
+    };
+    worker.onerror = (err) => {
+      segWorkerFailed = true;
+      for (const entry of segWorkerPending.values()) {
+        entry.reject(new Error(err?.message || 'Segmentation worker crashed'));
+      }
+      segWorkerPending.clear();
+      try {
+        worker.terminate();
+      } catch {
+        // ignore
+      }
+      segWorkerInstance = null;
+    };
+    segWorkerInstance = worker;
+    return worker;
+  } catch {
+    segWorkerFailed = true;
+    return null;
+  }
+}
+
+export function warmupSegmentationWorker() {
+  const worker = getSegmentationWorker();
+  if (!worker) return;
+  const id = ++segWorkerMsgId;
+  worker.postMessage({ id, type: 'warmup', payload: { modelUrl: '/models/u2netp.onnx' } });
+}
 
 async function getOrtSession(onProgress) {
   if (cachedOrtSession) return cachedOrtSession;
-  if (onProgress) onProgress('Loading ONNX Segmentation Model...', 15, 100);
-  cachedOrtSession = await ort.InferenceSession.create('/models/u2netp.onnx', {
-    executionProviders: ['wasm'],
-    graphOptimizationLevel: 'all'
-  });
-  if (onProgress) onProgress('Model Ready', 45, 100);
-  return cachedOrtSession;
+  if (!cachedOrtSessionPromise) {
+    if (onProgress) onProgress('Loading ONNX Segmentation Model...', 15, 100);
+    cachedOrtSessionPromise = ort.InferenceSession.create('/models/u2netp.onnx', {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all'
+    })
+      .then((sess) => {
+        cachedOrtSession = sess;
+        if (onProgress) onProgress('Model Ready', 45, 100);
+        return sess;
+      })
+      .catch((err) => {
+        cachedOrtSessionPromise = null;
+        throw err;
+      });
+  }
+  return cachedOrtSessionPromise;
 }
 
 /**
@@ -350,70 +411,149 @@ export function refineAlphaWithHighResEdges(prob320, origRgba, w, h) {
 }
 
 /**
- * Remove background from an image File/Blob:
- * 1. Attempts server-side `/api/segment` (BRIA Commercial API or local FastAPI `birefnet-general` / `u2net`)
- * 2. Falls back seamlessly to direct MIT `onnxruntime-web` inference on `/models/u2netp.onnx`.
+ * High-performance off-main-thread segmentation returning raw RGBA + alpha masks directly,
+ * avoiding redundant PNG blob encode/decode cycles and keeping the UI thread responsive.
  */
-export async function segmentSubjectPermissive(fileOrBlob, onProgress) {
-  try {
-    const formData = new FormData();
-    formData.append('file', fileOrBlob);
-    const resp = await fetch('/api/segment', {
-      method: 'POST',
-      body: formData
-    });
-    if (resp.ok && resp.headers.get('content-type')?.includes('image/png')) {
-      return await resp.blob();
+export async function segmentSubjectToMaskData(fileOrBlob, onProgress, maxWorkingDim = 2048) {
+  // Decode source image cleanly with optional createImageBitmap (faster & off-main-thread decode)
+  let sourceBitmap = null;
+  let sourceImg = null;
+  let origW = 0;
+  let origH = 0;
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      sourceBitmap = await createImageBitmap(fileOrBlob);
+      origW = sourceBitmap.width;
+      origH = sourceBitmap.height;
+    } catch {
+      sourceBitmap = null;
     }
-  } catch {
-    // Proceed to client-side ONNX Runtime Web
   }
 
-  const session = await getOrtSession(onProgress);
-
-  const imgUrl = URL.createObjectURL(fileOrBlob);
-  let img;
-  try {
-    img = await new Promise((res, rej) => {
-      const el = new Image();
-      el.crossOrigin = 'anonymous';
-      el.onload = () => res(el);
-      el.onerror = () => rej(new Error('Failed to decode source image for segmentation.'));
-      el.src = imgUrl;
-    });
-  } finally {
-    URL.revokeObjectURL(imgUrl);
+  if (!sourceBitmap) {
+    const imgUrl = URL.createObjectURL(fileOrBlob);
+    try {
+      sourceImg = await new Promise((res, rej) => {
+        const el = new Image();
+        el.crossOrigin = 'anonymous';
+        el.onload = () => res(el);
+        el.onerror = () => rej(new Error('Failed to decode source image for segmentation.'));
+        el.src = imgUrl;
+      });
+      origW = sourceImg.naturalWidth || sourceImg.width;
+      origH = sourceImg.naturalHeight || sourceImg.height;
+    } finally {
+      URL.revokeObjectURL(imgUrl);
+    }
   }
 
-  const w = img.naturalWidth || img.width;
-  const h = img.naturalHeight || img.height;
-  if (!w || !h) {
+  if (!origW || !origH) {
+    if (sourceBitmap) sourceBitmap.close();
     throw new Error('Invalid image dimensions (0x0).');
   }
+
+  // Cap working resolution so 12MP–48MP photos do not exhaust browser/WebView2 memory
+  const scale = Math.min(1, maxWorkingDim / Math.max(origW, origH));
+  const w = Math.max(1, Math.round(origW * scale));
+  const h = Math.max(1, Math.round(origH * scale));
+  const drawSource = sourceBitmap || sourceImg;
 
   const netSize = 320;
   const resizeCanvas = document.createElement('canvas');
   resizeCanvas.width = netSize;
   resizeCanvas.height = netSize;
-  const resizeCtx = resizeCanvas.getContext('2d');
-  resizeCtx.drawImage(img, 0, 0, netSize, netSize);
-  const resizedData = resizeCtx.getImageData(0, 0, netSize, netSize).data;
+  let resizedData;
+  try {
+    const resizeCtx = resizeCanvas.getContext('2d', { willReadFrequently: true });
+    resizeCtx.drawImage(drawSource, 0, 0, netSize, netSize);
+    resizedData = new Uint8ClampedArray(resizeCtx.getImageData(0, 0, netSize, netSize).data);
+  } finally {
+    resizeCanvas.width = 0;
+    resizeCanvas.height = 0;
+  }
 
-  const floatData = new Float32Array(3 * netSize * netSize);
+  const workCanvas = document.createElement('canvas');
+  workCanvas.width = w;
+  workCanvas.height = h;
+  let origRgba;
+  try {
+    const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+    workCtx.drawImage(drawSource, 0, 0, w, h);
+    origRgba = new Uint8ClampedArray(workCtx.getImageData(0, 0, w, h).data);
+  } finally {
+    workCanvas.width = 0;
+    workCanvas.height = 0;
+    if (sourceBitmap) {
+      try {
+        sourceBitmap.close();
+      } catch {
+        // ignore
+      }
+    }
+    sourceImg = null;
+  }
+
+  // Attempt off-main-thread Web Worker inference + matting + decontamination
+  const worker = getSegmentationWorker();
+  if (worker) {
+    if (onProgress) onProgress('Running Off-Thread Neural Segmentation...', 60, 100);
+    const id = ++segWorkerMsgId;
+    const workerOrigCopy = new Uint8ClampedArray(origRgba);
+    try {
+      const workerResult = await new Promise((resolve, reject) => {
+        segWorkerPending.set(id, { resolve, reject });
+        worker.postMessage(
+          {
+            id,
+            type: 'segment',
+            payload: {
+              resizedData: resizedData.buffer,
+              origRgbaBuffer: workerOrigCopy.buffer,
+              w,
+              h,
+              netSize,
+              modelUrl: '/models/u2netp.onnx'
+            }
+          },
+          [resizedData.buffer, workerOrigCopy.buffer]
+        );
+      });
+
+      const autoAlphaMask = new Uint8ClampedArray(workerResult.alphaBuffer);
+      const decontaminatedRgba = new Uint8ClampedArray(workerResult.rgbaBuffer);
+      let nonZero = 0;
+      for (let i = 0; i < autoAlphaMask.length; i++) {
+        if (autoAlphaMask[i] > 15) {
+          nonZero++;
+          break;
+        }
+      }
+      if (nonZero === 0) {
+        throw new Error('Automatic cutout returned an empty subject mask.');
+      }
+      if (onProgress) onProgress('Matting Complete', 95, 100);
+      return { w, h, origW, origH, origRgba, autoAlphaMask, decontaminatedRgba };
+    } catch (workerErr) {
+      if (workerErr?.message?.includes('empty subject mask')) throw workerErr;
+      // Fall through to main-thread ONNX if worker failed to load
+    }
+  }
+
+  // Main-thread fallback with explicit tensor disposal
+  const session = await getOrtSession(onProgress);
   const planeSize = netSize * netSize;
-
+  const floatData = new Float32Array(3 * planeSize);
   let maxVal = 1.0;
   for (let i = 0; i < resizedData.length; i += 4) {
     if (resizedData[i] > maxVal) maxVal = resizedData[i];
     if (resizedData[i + 1] > maxVal) maxVal = resizedData[i + 1];
     if (resizedData[i + 2] > maxVal) maxVal = resizedData[i + 2];
   }
-
   for (let i = 0; i < planeSize; i++) {
     const r = resizedData[i * 4] / maxVal;
     const g = resizedData[i * 4 + 1] / maxVal;
     const b = resizedData[i * 4 + 2] / maxVal;
-
     floatData[i] = (r - 0.485) / 0.229;
     floatData[planeSize + i] = (g - 0.456) / 0.224;
     floatData[2 * planeSize + i] = (b - 0.406) / 0.225;
@@ -421,38 +561,87 @@ export async function segmentSubjectPermissive(fileOrBlob, onProgress) {
 
   if (onProgress) onProgress('Running Neural Segmentation...', 65, 100);
   const inputName = session.inputNames[0];
-  const tensor = new ort.Tensor('float32', floatData, [1, 3, netSize, netSize]);
-  const results = await session.run({ [inputName]: tensor });
-  const outputName = session.outputNames[0];
-  const rawPred = results[outputName].data;
-
-  let minP = Infinity;
-  let maxP = -Infinity;
-  for (let i = 0; i < rawPred.length; i++) {
-    if (rawPred[i] < minP) minP = rawPred[i];
-    if (rawPred[i] > maxP) maxP = rawPred[i];
-  }
-  const rangeP = Math.max(1e-6, maxP - minP);
-  const prob320 = new Float32Array(planeSize);
-  for (let i = 0; i < planeSize; i++) {
-    prob320[i] = (rawPred[i] - minP) / rangeP;
+  let tensor = null;
+  let results = null;
+  let prob320;
+  try {
+    tensor = new ort.Tensor('float32', floatData, [1, 3, netSize, netSize]);
+    results = await session.run({ [inputName]: tensor });
+    const outputName = session.outputNames[0];
+    const rawPred = results[outputName].data;
+    let minP = Infinity;
+    let maxP = -Infinity;
+    for (let i = 0; i < rawPred.length; i++) {
+      if (rawPred[i] < minP) minP = rawPred[i];
+      if (rawPred[i] > maxP) maxP = rawPred[i];
+    }
+    const rangeP = Math.max(1e-6, maxP - minP);
+    prob320 = new Float32Array(planeSize);
+    for (let i = 0; i < planeSize; i++) {
+      prob320[i] = (rawPred[i] - minP) / rangeP;
+    }
+  } finally {
+    try {
+      tensor?.dispose?.();
+    } catch {
+      // ignore
+    }
+    if (results) {
+      for (const k of Object.keys(results)) {
+        try {
+          results[k]?.dispose?.();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   if (onProgress) onProgress('Refining High-Res Alpha & Decontaminating Edges...', 90, 100);
+  const autoAlphaMask = refineAlphaWithHighResEdges(prob320, origRgba, w, h);
+  const decontaminatedRgba = decontaminateForegroundRgb(origRgba, autoAlphaMask, w, h, 0.85);
+  return { w, h, origW, origH, origRgba, autoAlphaMask, decontaminatedRgba };
+}
+
+/**
+ * Remove background from an image File/Blob:
+ * 1. Checks server-side `/api/segment` once (caches availability so batches don't repeat 501 calls)
+ * 2. Falls back seamlessly to off-thread MIT `onnxruntime-web` inference on `/models/u2netp.onnx`.
+ */
+export async function segmentSubjectPermissive(fileOrBlob, onProgress) {
+  if (!serverSegmentChecked || serverSegmentAvailable) {
+    try {
+      const formData = new FormData();
+      formData.append('file', fileOrBlob);
+      const resp = await fetch('/api/segment', {
+        method: 'POST',
+        body: formData
+      });
+      serverSegmentChecked = true;
+      if (resp.ok && resp.headers.get('content-type')?.includes('image/png')) {
+        serverSegmentAvailable = true;
+        return await resp.blob();
+      }
+      serverSegmentAvailable = false;
+    } catch {
+      serverSegmentChecked = true;
+      serverSegmentAvailable = false;
+    }
+  }
+
+  const { w, h, decontaminatedRgba } = await segmentSubjectToMaskData(fileOrBlob, onProgress);
   const outCanvas = document.createElement('canvas');
   outCanvas.width = w;
   outCanvas.height = h;
-  const outCtx = outCanvas.getContext('2d');
-  outCtx.drawImage(img, 0, 0, w, h);
-  const fullImgData = outCtx.getImageData(0, 0, w, h);
-  const origRgba = fullImgData.data;
-
-  const refinedAlpha = refineAlphaWithHighResEdges(prob320, origRgba, w, h);
-  const decontaminatedRgba = decontaminateForegroundRgb(origRgba, refinedAlpha, w, h, 0.85);
-  fullImgData.data.set(decontaminatedRgba);
-  outCtx.putImageData(fullImgData, 0, 0);
-
-  return await new Promise((resolve) => outCanvas.toBlob(resolve, 'image/png', 1.0));
+  try {
+    const outCtx = outCanvas.getContext('2d');
+    const imgData = new ImageData(decontaminatedRgba, w, h);
+    outCtx.putImageData(imgData, 0, 0);
+    return await new Promise((resolve) => outCanvas.toBlob(resolve, 'image/png', 1.0));
+  } finally {
+    outCanvas.width = 0;
+    outCanvas.height = 0;
+  }
 }
 
 /**
@@ -503,9 +692,15 @@ export function traceMarchingSquaresSvgPath(ctx, width, height) {
   const smallCanvas = document.createElement('canvas');
   smallCanvas.width = gridW;
   smallCanvas.height = gridH;
-  const smallCtx = smallCanvas.getContext('2d');
-  smallCtx.drawImage(ctx.canvas, 0, 0, gridW, gridH);
-  const alphaData = smallCtx.getImageData(0, 0, gridW, gridH).data;
+  let alphaData;
+  try {
+    const smallCtx = smallCanvas.getContext('2d', { willReadFrequently: true });
+    smallCtx.drawImage(ctx.canvas, 0, 0, gridW, gridH);
+    alphaData = new Uint8ClampedArray(smallCtx.getImageData(0, 0, gridW, gridH).data);
+  } finally {
+    smallCanvas.width = 0;
+    smallCanvas.height = 0;
+  }
 
   const gw = gridW + 2;
   const gh = gridH + 2;

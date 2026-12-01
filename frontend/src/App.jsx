@@ -26,10 +26,22 @@ import {
 } from 'lucide-react';
 import JSZip from 'jszip';
 import {
-  segmentSubjectPermissive,
+  segmentSubjectToMaskData,
+  warmupSegmentationWorker,
   traceMarchingSquaresSvgPath,
   applyMaskRefinements
 } from './lib/mitSegmentationEngine';
+import {
+  BATCH_PIPELINE_CONFIG,
+  releaseCanvas,
+  revokeObjectUrlSafe,
+  createEngineLruCache,
+  runBoundedQueue,
+  createThrottledCallback,
+  canvasToBlobUrl,
+  encodeAlphaMaskToBlob,
+  decodeAlphaMaskFromBlob
+} from './lib/batchPipeline';
 import {
   COMMERCIAL_CONFIG,
   loadPersistedEntitlementState,
@@ -366,34 +378,55 @@ async function loadAllStudioBackdrops() {
  * Generates a fast, lightweight 320px thumbnail before full-resolution segmentation
  */
 async function generateLightweightThumbnail(file) {
-  const tempUrl = URL.createObjectURL(file);
+  let bitmap = null;
+  let tempUrl = null;
+  let img = null;
+  const canvas = document.createElement('canvas');
   try {
-    const img = await loadImageSafe(tempUrl);
-    if (!img || !(img.naturalWidth || img.width)) {
-      throw new Error('Unsupported or corrupt image file.');
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file);
+      } catch {
+        bitmap = null;
+      }
     }
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    const scale = Math.min(1, 320 / Math.max(w, h));
+    if (!bitmap) {
+      tempUrl = URL.createObjectURL(file);
+      img = await loadImageSafe(tempUrl);
+      if (!img || !(img.naturalWidth || img.width)) {
+        throw new Error('Unsupported or corrupt image file.');
+      }
+    }
+    const source = bitmap || img;
+    const w = bitmap ? bitmap.width : img.naturalWidth || img.width;
+    const h = bitmap ? bitmap.height : img.naturalHeight || img.height;
+    const scale = Math.min(1, BATCH_PIPELINE_CONFIG.thumbnailMaxDim / Math.max(w, h));
     const tw = Math.max(1, Math.round(w * scale));
     const th = Math.max(1, Math.round(h * scale));
-    const canvas = document.createElement('canvas');
     canvas.width = tw;
     canvas.height = th;
     const ctx = canvas.getContext('2d');
-    ctx.drawImage(img, 0, 0, tw, th);
-    const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.82));
+    ctx.drawImage(source, 0, 0, tw, th);
+    const thumbUrl = await canvasToBlobUrl(canvas, 'image/jpeg', 0.8);
     return {
-      thumbUrl: blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/jpeg', 0.82),
+      thumbUrl,
       width: w,
       height: h
     };
   } finally {
-    URL.revokeObjectURL(tempUrl);
+    releaseCanvas(canvas);
+    if (bitmap) {
+      try {
+        bitmap.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (tempUrl) URL.revokeObjectURL(tempUrl);
   }
 }
 
-function createWatermarkedPreviewDataUrl(
+async function createWatermarkedPreviewDataUrl(
   sourceCanvas,
   watermarkText = '',
   watermarkFont = 'Plus Jakarta Sans'
@@ -403,42 +436,46 @@ function createWatermarkedPreviewDataUrl(
   const c = document.createElement('canvas');
   c.width = prevW;
   c.height = prevH;
-  const ctx = c.getContext('2d');
+  try {
+    const ctx = c.getContext('2d');
 
-  ctx.fillStyle = '#0d0f17';
-  ctx.fillRect(0, 0, prevW, prevH);
-  const tile = 22;
-  ctx.fillStyle = '#151926';
-  for (let y = 0; y < prevH; y += tile) {
-    for (let x = 0; x < prevW; x += tile) {
-      if (((x / tile) + (y / tile)) % 2 === 0) {
-        ctx.fillRect(x, y, tile, tile);
+    ctx.fillStyle = '#0d0f17';
+    ctx.fillRect(0, 0, prevW, prevH);
+    const tile = 22;
+    ctx.fillStyle = '#151926';
+    for (let y = 0; y < prevH; y += tile) {
+      for (let x = 0; x < prevW; x += tile) {
+        if ((x / tile + y / tile) % 2 === 0) {
+          ctx.fillRect(x, y, tile, tile);
+        }
       }
     }
-  }
 
-  ctx.drawImage(sourceCanvas, 0, 0, prevW, prevH);
+    ctx.drawImage(sourceCanvas, 0, 0, prevW, prevH);
 
-  if (watermarkText && watermarkText.trim()) {
-    ctx.save();
-    ctx.translate(prevW / 2, prevH / 2);
-    ctx.rotate((-24 * Math.PI) / 180);
-    ctx.font = `600 17px "${watermarkFont}", "Plus Jakarta Sans", sans-serif`;
-    ctx.textAlign = 'center';
+    if (watermarkText && watermarkText.trim()) {
+      ctx.save();
+      ctx.translate(prevW / 2, prevH / 2);
+      ctx.rotate((-24 * Math.PI) / 180);
+      ctx.font = `600 17px "${watermarkFont}", "Plus Jakarta Sans", sans-serif`;
+      ctx.textAlign = 'center';
 
-    for (let y = -prevH; y <= prevH; y += 118) {
-      for (let x = -prevW; x <= prevW; x += 380) {
-        ctx.strokeStyle = 'rgba(7, 8, 12, 0.34)';
-        ctx.lineWidth = 2.5;
-        ctx.strokeText(watermarkText, x, y);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
-        ctx.fillText(watermarkText, x, y);
+      for (let y = -prevH; y <= prevH; y += 118) {
+        for (let x = -prevW; x <= prevW; x += 380) {
+          ctx.strokeStyle = 'rgba(7, 8, 12, 0.34)';
+          ctx.lineWidth = 2.5;
+          ctx.strokeText(watermarkText, x, y);
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.34)';
+          ctx.fillText(watermarkText, x, y);
+        }
       }
+      ctx.restore();
     }
-    ctx.restore();
-  }
 
-  return c.toDataURL('image/jpeg', 0.88);
+    return await canvasToBlobUrl(c, 'image/jpeg', 0.86);
+  } finally {
+    releaseCanvas(c);
+  }
 }
 
 /**
@@ -460,10 +497,14 @@ function buildPolishedSubjectFromRgba(origImg, rgbaBuffer, alphaMask, w, h, poli
     const smoothCanvas = document.createElement('canvas');
     smoothCanvas.width = w;
     smoothCanvas.height = h;
-    const smoothCtx = smoothCanvas.getContext('2d');
-    smoothCtx.filter = 'blur(2.0px)';
-    smoothCtx.drawImage(origImg, 0, 0, w, h);
-    smoothData = smoothCtx.getImageData(0, 0, w, h).data;
+    try {
+      const smoothCtx = smoothCanvas.getContext('2d', { willReadFrequently: true });
+      smoothCtx.filter = 'blur(2.0px)';
+      smoothCtx.drawImage(origImg, 0, 0, w, h);
+      smoothData = new Uint8ClampedArray(smoothCtx.getImageData(0, 0, w, h).data);
+    } finally {
+      releaseCanvas(smoothCanvas);
+    }
   }
 
   const shadowLiftGamma = polishIntensity === 'high' ? 0.76 : polishIntensity === 'medium' ? 0.86 : 1.0;
@@ -670,17 +711,54 @@ async function renderSingleEnvironmentComposite(
     ctx.drawImage(subjectCanvas, tightBbox.x, tightBbox.y, tightBbox.w, tightBbox.h, drawX, drawY, drawW, drawH);
   }
 
-  const cleanUrl =
-    styleId === 'transparent'
-      ? canvas.toDataURL('image/png')
-      : canvas.toDataURL('image/jpeg', 0.94);
-  const previewUrl = createWatermarkedPreviewDataUrl(canvas, watermarkText, watermarkFont);
-  return { cleanUrl, previewUrl };
+  try {
+    const cleanUrl =
+      styleId === 'transparent'
+        ? await canvasToBlobUrl(canvas, 'image/png', 1.0)
+        : await canvasToBlobUrl(canvas, 'image/jpeg', 0.94);
+    const previewUrl = await createWatermarkedPreviewDataUrl(canvas, watermarkText, watermarkFont);
+    return { cleanUrl, previewUrl };
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
+/**
+ * Lazily builds a standalone Vector-Clipped .SVG from an engineCache only when exported.
+ * Releases the temporary cropped stickerCanvas immediately after generating the SVG string.
+ */
+function buildSvgMarkupFromEngineCache(engineCache) {
+  if (!engineCache?.subjectCanvas || !engineCache?.tightBbox) return null;
+  const { subjectCanvas, tightBbox } = engineCache;
+  const stickerCanvas = document.createElement('canvas');
+  stickerCanvas.width = tightBbox.w;
+  stickerCanvas.height = tightBbox.h;
+  try {
+    const stickerCtx = stickerCanvas.getContext('2d');
+    stickerCtx.drawImage(
+      subjectCanvas,
+      tightBbox.x,
+      tightBbox.y,
+      tightBbox.w,
+      tightBbox.h,
+      0,
+      0,
+      tightBbox.w,
+      tightBbox.h
+    );
+    const trimmedDataUrl = stickerCanvas.toDataURL('image/png');
+    return createStandaloneSvgMarkup(stickerCanvas, trimmedDataUrl);
+  } finally {
+    releaseCanvas(stickerCanvas);
+  }
 }
 
 /**
  * Prepares the Subject Cutout Engine Cache + Aligned Before Image + Active Environment Composite.
- * Other environments are rendered lazily on demand when selected or exported.
+ * Supports:
+ * - `precomputedMaskData`: direct off-thread Web Worker output (zero redundant PNG decode / decontamination)
+ * - `lightweightBatchMode`: keeps batch memory flat by encoding a compact alpha mask Blob + 360px thumbnail
+ *   and releasing heavy canvases/typed arrays immediately until the user selects or exports the item.
  */
 async function buildSubjectAndActiveBackdrop(
   originalFileOrUrl,
@@ -690,12 +768,23 @@ async function buildSubjectAndActiveBackdrop(
   activeStyleId = 'corkboard',
   existingEngineCache = null,
   refineOptions = null,
-  watermarkFont = 'Plus Jakarta Sans'
+  watermarkFont = 'Plus Jakarta Sans',
+  precomputedMaskData = null,
+  lightweightBatchMode = false
 ) {
-  let w, h, origImg, origRgba, autoAlphaMask, userAlphaMask;
+  let w, h, origImg = null, origRgba, autoAlphaMask, userAlphaMask, preDecontamRgba = null;
 
   if (existingEngineCache) {
     ({ w, h, origImg, origRgba, autoAlphaMask, userAlphaMask } = existingEngineCache);
+  } else if (precomputedMaskData) {
+    ({
+      w,
+      h,
+      origRgba,
+      autoAlphaMask,
+      decontaminatedRgba: preDecontamRgba
+    } = precomputedMaskData);
+    userAlphaMask = new Uint8ClampedArray(autoAlphaMask);
   } else {
     const origUrl =
       typeof originalFileOrUrl === 'string'
@@ -723,9 +812,13 @@ async function buildSubjectAndActiveBackdrop(
       const rawCanvas = document.createElement('canvas');
       rawCanvas.width = w;
       rawCanvas.height = h;
-      const rawCtx = rawCanvas.getContext('2d');
-      rawCtx.drawImage(origImg || cutImg, 0, 0, w, h);
-      origRgba = new Uint8ClampedArray(rawCtx.getImageData(0, 0, w, h).data);
+      try {
+        const rawCtx = rawCanvas.getContext('2d', { willReadFrequently: true });
+        rawCtx.drawImage(origImg || cutImg, 0, 0, w, h);
+        origRgba = new Uint8ClampedArray(rawCtx.getImageData(0, 0, w, h).data);
+      } finally {
+        releaseCanvas(rawCanvas);
+      }
 
       // Extract cutout alpha mask (and if cutout has pre-cleaned RGB, blend it in)
       autoAlphaMask = new Uint8ClampedArray(w * h);
@@ -733,23 +826,26 @@ async function buildSubjectAndActiveBackdrop(
         const cutCanvas = document.createElement('canvas');
         cutCanvas.width = w;
         cutCanvas.height = h;
-        const cutCtx = cutCanvas.getContext('2d');
-        cutCtx.drawImage(cutImg, 0, 0, w, h);
-        const cutData = cutCtx.getImageData(0, 0, w, h).data;
-        let nonZero = 0;
-        for (let i = 0; i < w * h; i++) {
-          const a = cutData[i * 4 + 3];
-          autoAlphaMask[i] = a;
-          if (a > 15) nonZero++;
-          // Use decontaminated RGB from cutout on visible pixels
-          if (a > 0) {
-            origRgba[i * 4] = cutData[i * 4];
-            origRgba[i * 4 + 1] = cutData[i * 4 + 1];
-            origRgba[i * 4 + 2] = cutData[i * 4 + 2];
+        try {
+          const cutCtx = cutCanvas.getContext('2d', { willReadFrequently: true });
+          cutCtx.drawImage(cutImg, 0, 0, w, h);
+          const cutData = cutCtx.getImageData(0, 0, w, h).data;
+          let nonZero = 0;
+          for (let i = 0; i < w * h; i++) {
+            const a = cutData[i * 4 + 3];
+            autoAlphaMask[i] = a;
+            if (a > 15) nonZero++;
+            if (a > 0) {
+              origRgba[i * 4] = cutData[i * 4];
+              origRgba[i * 4 + 1] = cutData[i * 4 + 1];
+              origRgba[i * 4 + 2] = cutData[i * 4 + 2];
+            }
           }
-        }
-        if (nonZero === 0) {
-          throw new Error('Automatic cutout returned an empty subject mask.');
+          if (nonZero === 0) {
+            throw new Error('Automatic cutout returned an empty subject mask.');
+          }
+        } finally {
+          releaseCanvas(cutCanvas);
         }
       } else {
         autoAlphaMask.fill(255);
@@ -768,13 +864,17 @@ async function buildSubjectAndActiveBackdrop(
     decontaminateStrength: 0.85
   };
 
-  const { rgba: refinedRgba, alpha: finalAlpha } = applyMaskRefinements(
-    origRgba,
-    userAlphaMask,
-    w,
-    h,
-    effectiveRefine
-  );
+  let refinedRgba;
+  let finalAlpha;
+  if (preDecontamRgba && !refineOptions) {
+    // Already decontaminated off-thread in the Web Worker — skip duplicate full-res pass!
+    refinedRgba = preDecontamRgba;
+    finalAlpha = userAlphaMask;
+  } else {
+    const res = applyMaskRefinements(origRgba, userAlphaMask, w, h, effectiveRefine);
+    refinedRgba = res.rgba;
+    finalAlpha = res.alpha;
+  }
 
   const subjectCanvas = buildPolishedSubjectFromRgba(
     origImg,
@@ -784,30 +884,11 @@ async function buildSubjectAndActiveBackdrop(
     h,
     polishIntensity
   );
-  const subjectCtx = subjectCanvas.getContext('2d');
-
-  // Full-resolution transparent PNG URL for direct export
-  const fullResAlphaPngUrl = subjectCanvas.toDataURL('image/png');
-
-  // Tightly cropped Sticker PNG + Marching Squares Vector-Clipped SVG
+  const subjectCtx = subjectCanvas.getContext('2d', { willReadFrequently: true });
   const tightBbox = getTransparentBoundingBox(subjectCtx, w, h);
-  const stickerCanvas = document.createElement('canvas');
-  stickerCanvas.width = tightBbox.w;
-  stickerCanvas.height = tightBbox.h;
-  const stickerCtx = stickerCanvas.getContext('2d');
-  stickerCtx.drawImage(
-    subjectCanvas,
-    tightBbox.x,
-    tightBbox.y,
-    tightBbox.w,
-    tightBbox.h,
-    0,
-    0,
-    tightBbox.w,
-    tightBbox.h
-  );
-  const trimmedStickerUrl = stickerCanvas.toDataURL('image/png');
-  const svgMarkup = createStandaloneSvgMarkup(stickerCanvas, trimmedStickerUrl);
+
+  // Compact persisted alpha mask Blob for fast on-demand re-hydration after LRU eviction
+  const alphaMaskBlob = await encodeAlphaMaskToBlob(userAlphaMask, w, h);
 
   const sceneW = 1448;
   const sceneH = 1086;
@@ -819,43 +900,133 @@ async function buildSubjectAndActiveBackdrop(
   const drawX = Math.floor((sceneW - drawW) / 2);
   const drawY = Math.floor((sceneH - drawH) * 0.5);
 
-  // Aligned Before Image (1448x1086 4:3) — always uses the exact same coordinate transform as the subject!
+  // Lightweight batch path: generate compact 360px preview thumb & release heavy canvases immediately
+  if (lightweightBatchMode) {
+    const thumbW = 360;
+    const thumbH = 270;
+    const thumbScale = thumbW / sceneW;
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = thumbW;
+    thumbCanvas.height = thumbH;
+    let compactThumbUrl = null;
+    try {
+      const tCtx = thumbCanvas.getContext('2d');
+      const backdrops = await loadAllStudioBackdrops();
+      const bg =
+        activeStyleId === 'green_screen'
+          ? backdrops.greenScreen
+          : activeStyleId === 'chalkboard'
+          ? backdrops.chalkboard
+          : activeStyleId === 'grass_yard'
+          ? backdrops.grass
+          : activeStyleId === 'corkboard'
+          ? backdrops.corkboard
+          : null;
+      if (bg) {
+        tCtx.drawImage(bg, 0, 0, thumbW, thumbH);
+      } else {
+        tCtx.fillStyle = '#0d0f17';
+        tCtx.fillRect(0, 0, thumbW, thumbH);
+      }
+      tCtx.drawImage(
+        subjectCanvas,
+        tightBbox.x,
+        tightBbox.y,
+        tightBbox.w,
+        tightBbox.h,
+        Math.round(drawX * thumbScale),
+        Math.round(drawY * thumbScale),
+        Math.max(1, Math.round(drawW * thumbScale)),
+        Math.max(1, Math.round(drawH * thumbScale))
+      );
+      compactThumbUrl = await canvasToBlobUrl(thumbCanvas, 'image/jpeg', 0.8);
+    } finally {
+      releaseCanvas(thumbCanvas);
+      releaseCanvas(subjectCanvas);
+    }
+
+    return {
+      engineCache: null,
+      alphaMaskBlob,
+      maskDims: { w, h },
+      compactThumbUrl,
+      alignedBeforeUrl: null,
+      trimmedStickerUrl: null,
+      fullResAlphaPngUrl: null,
+      svgMarkup: null,
+      cleanByStyle: {},
+      previewByStyle: {}
+    };
+  }
+
+  // Full-resolution transparent PNG Blob URL (off-heap Blob instead of giant base64 string)
+  const fullResAlphaPngUrl = await canvasToBlobUrl(subjectCanvas, 'image/png', 1.0);
+
+  // Tightly cropped Sticker PNG Blob URL
+  const stickerCanvas = document.createElement('canvas');
+  stickerCanvas.width = tightBbox.w;
+  stickerCanvas.height = tightBbox.h;
+  let trimmedStickerUrl;
+  try {
+    const stickerCtx = stickerCanvas.getContext('2d');
+    stickerCtx.drawImage(
+      subjectCanvas,
+      tightBbox.x,
+      tightBbox.y,
+      tightBbox.w,
+      tightBbox.h,
+      0,
+      0,
+      tightBbox.w,
+      tightBbox.h
+    );
+    trimmedStickerUrl = await canvasToBlobUrl(stickerCanvas, 'image/png', 1.0);
+  } finally {
+    releaseCanvas(stickerCanvas);
+  }
+
+  // Aligned Before Image (1448x1086 4:3) — uses the exact same coordinate transform as the subject!
   let alignedBeforeUrl = existingEngineCache?.alignedBeforeUrl || null;
-  if (!alignedBeforeUrl && origImg) {
+  if (!alignedBeforeUrl) {
     const beforeCanvas = document.createElement('canvas');
     beforeCanvas.width = sceneW;
     beforeCanvas.height = sceneH;
-    const beforeCtx = beforeCanvas.getContext('2d');
-    beforeCtx.fillStyle = '#07080c';
-    beforeCtx.fillRect(0, 0, sceneW, sceneH);
+    try {
+      const beforeCtx = beforeCanvas.getContext('2d');
+      beforeCtx.fillStyle = '#07080c';
+      beforeCtx.fillRect(0, 0, sceneW, sceneH);
 
-    const origW = origImg.naturalWidth || origImg.width;
-    const origH = origImg.naturalHeight || origImg.height;
-    const scaleRatioX = w / origW;
-    const scaleRatioY = h / origH;
+      const fullOrigW = Math.round(w * sceneScale);
+      const fullOrigH = Math.round(h * sceneScale);
+      const fullOrigX = Math.round(drawX - tightBbox.x * sceneScale);
+      const fullOrigY = Math.round(drawY - tightBbox.y * sceneScale);
 
-    const fullOrigW = Math.round(w * sceneScale);
-    const fullOrigH = Math.round(h * sceneScale);
-    const fullOrigX = Math.round(drawX - tightBbox.x * sceneScale);
-    const fullOrigY = Math.round(drawY - tightBbox.y * sceneScale);
-    beforeCtx.drawImage(
-      origImg,
-      0,
-      0,
-      origW,
-      origH,
-      fullOrigX,
-      fullOrigY,
-      fullOrigW / (scaleRatioX || 1) * (scaleRatioX || 1),
-      fullOrigH / (scaleRatioY || 1) * (scaleRatioY || 1)
-    );
-    alignedBeforeUrl = beforeCanvas.toDataURL('image/jpeg', 0.90);
+      if (origImg) {
+        const origW = origImg.naturalWidth || origImg.width;
+        const origH = origImg.naturalHeight || origImg.height;
+        beforeCtx.drawImage(origImg, 0, 0, origW, origH, fullOrigX, fullOrigY, fullOrigW, fullOrigH);
+      } else if (origRgba) {
+        const tmpOrig = document.createElement('canvas');
+        tmpOrig.width = w;
+        tmpOrig.height = h;
+        try {
+          const tmpCtx = tmpOrig.getContext('2d');
+          tmpCtx.putImageData(new ImageData(origRgba, w, h), 0, 0);
+          beforeCtx.drawImage(tmpOrig, 0, 0, w, h, fullOrigX, fullOrigY, fullOrigW, fullOrigH);
+        } finally {
+          releaseCanvas(tmpOrig);
+        }
+      }
+      alignedBeforeUrl = await canvasToBlobUrl(beforeCanvas, 'image/jpeg', 0.88);
+    } finally {
+      releaseCanvas(beforeCanvas);
+    }
   }
 
   const engineCache = {
     w,
     h,
-    origImg,
+    origImg: null,
     origRgba,
     autoAlphaMask,
     userAlphaMask,
@@ -892,10 +1063,13 @@ async function buildSubjectAndActiveBackdrop(
 
   return {
     engineCache,
+    alphaMaskBlob,
+    maskDims: { w, h },
+    compactThumbUrl: activeRendered.previewUrl,
     alignedBeforeUrl,
     trimmedStickerUrl,
     fullResAlphaPngUrl,
-    svgMarkup,
+    svgMarkup: null,
     cleanByStyle,
     previewByStyle
   };
@@ -1016,6 +1190,15 @@ export default function App() {
   const seenHashesRef = useRef(new Map());
   const batchCancelRef = useRef(false);
   const objectUrlsRef = useRef(new Set());
+  const engineLruCacheRef = useRef(createEngineLruCache(BATCH_PIPELINE_CONFIG.maxCachedEngines));
+  const throttledProgressRef = useRef(null);
+
+  if (!throttledProgressRef.current) {
+    throttledProgressRef.current = createThrottledCallback(
+      (msg) => setProgressMsg(msg),
+      BATCH_PIPELINE_CONFIG.progressThrottleMs
+    );
+  }
 
   // Refiner Canvas & History Refs
   const refinerCanvasRef = useRef(null);
@@ -1104,6 +1287,9 @@ export default function App() {
 
   useEffect(() => {
     const tracked = objectUrlsRef.current;
+    const lruCache = engineLruCacheRef.current;
+    const progressThrottler = throttledProgressRef.current;
+    warmupSegmentationWorker();
     const onBeforeInstall = (e) => {
       e.preventDefault();
       setInstallPromptEvent(e);
@@ -1183,7 +1369,9 @@ export default function App() {
 
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      tracked.forEach((url) => URL.revokeObjectURL(url));
+      progressThrottler?.cancel?.();
+      lruCache.clear();
+      tracked.forEach((url) => revokeObjectUrlSafe(url));
       tracked.clear();
     };
   }, []);
@@ -1275,27 +1463,154 @@ export default function App() {
     };
   }, []);
 
-  // On-demand environment rendering whenever selectedJob or backdropStyle changes
+  // Reconstructs a full-fidelity engineCache on demand for a lightweight batch job
+  const hydrateJobEngine = useCallback(
+    async (job, targetStyle = backdropStyle) => {
+      if (!job || job.status !== 'completed') return null;
+
+      // 1. Check LRU cache first
+      const cached = engineLruCacheRef.current.get(job.job_id);
+      if (cached && cached.subjectCanvas && cached.subjectCanvas.width > 0) {
+        engineLruCacheRef.current.pin(job.job_id);
+        return { job: { ...job, _engineCache: cached }, engineCache: cached };
+      }
+
+      if (job._engineCache?.subjectCanvas && job._engineCache.subjectCanvas.width > 0) {
+        engineLruCacheRef.current.set(job.job_id, job._engineCache);
+        engineLruCacheRef.current.pin(job.job_id);
+        return { job, engineCache: job._engineCache };
+      }
+
+      // 2. Re-hydrate from File + compact persisted _alphaMaskBlob (no ONNX re-run needed!)
+      if (job.file && job._alphaMaskBlob && job._maskDims) {
+        const { w, h } = job._maskDims;
+        const alphaMask = await decodeAlphaMaskFromBlob(job._alphaMaskBlob, w, h);
+        let bitmap = null;
+        let tempUrl = null;
+        let img = null;
+        const workCanvas = document.createElement('canvas');
+        workCanvas.width = w;
+        workCanvas.height = h;
+        let origRgba;
+        try {
+          if (typeof createImageBitmap === 'function') {
+            try {
+              bitmap = await createImageBitmap(job.file);
+            } catch {
+              bitmap = null;
+            }
+          }
+          if (!bitmap) {
+            tempUrl = URL.createObjectURL(job.file);
+            img = await loadImageSafe(tempUrl);
+          }
+          const ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(bitmap || img, 0, 0, w, h);
+          origRgba = new Uint8ClampedArray(ctx.getImageData(0, 0, w, h).data);
+        } finally {
+          releaseCanvas(workCanvas);
+          if (bitmap) {
+            try {
+              bitmap.close();
+            } catch {
+              // ignore
+            }
+          }
+          if (tempUrl) URL.revokeObjectURL(tempUrl);
+        }
+
+        const built = await buildSubjectAndActiveBackdrop(
+          null,
+          null,
+          polishIntensity,
+          watermarkText,
+          targetStyle,
+          null,
+          null,
+          watermarkFont,
+          { w, h, origRgba, autoAlphaMask: alphaMask, decontaminatedRgba: null },
+          false
+        );
+
+        engineLruCacheRef.current.set(job.job_id, built.engineCache);
+        engineLruCacheRef.current.pin(job.job_id);
+
+        if (built.alignedBeforeUrl) trackUrl(built.alignedBeforeUrl);
+        if (built.fullResAlphaPngUrl) trackUrl(built.fullResAlphaPngUrl);
+        if (built.trimmedStickerUrl) trackUrl(built.trimmedStickerUrl);
+        if (built.cleanByStyle?.[targetStyle]) trackUrl(built.cleanByStyle[targetStyle]);
+        if (built.previewByStyle?.[targetStyle]) trackUrl(built.previewByStyle[targetStyle]);
+
+        const hydratedJob = {
+          ...job,
+          _engineCache: built.engineCache,
+          aligned_before_url: built.alignedBeforeUrl,
+          trimmed_sticker_url: built.trimmedStickerUrl,
+          full_res_alpha_url: built.fullResAlphaPngUrl,
+          cleanByStyle: { ...job.cleanByStyle, ...built.cleanByStyle },
+          previewByStyle: { ...job.previewByStyle, ...built.previewByStyle }
+        };
+        return { job: hydratedJob, engineCache: built.engineCache };
+      }
+
+      return null;
+    },
+    [backdropStyle, polishIntensity, watermarkText, watermarkFont, trackUrl]
+  );
+
+  // On-demand hydration & environment rendering whenever selectedJob or backdropStyle changes
   useEffect(() => {
     let active = true;
     async function ensureStyleReady() {
       if (!selectedJob || selectedJob.status !== 'completed') return;
-      if (selectedJob.previewByStyle?.[backdropStyle] && selectedJob.cleanByStyle?.[backdropStyle]) {
+
+      // Hydrate lightweight batch item if selected on stage
+      let workingJob = selectedJob;
+      let engineCache =
+        engineLruCacheRef.current.get(selectedJob.job_id) || selectedJob._engineCache;
+      if (!engineCache || !engineCache.subjectCanvas || engineCache.subjectCanvas.width === 0) {
+        if (!selectedJob.file || !selectedJob._alphaMaskBlob) return;
+        const hydrated = await hydrateJobEngine(selectedJob, backdropStyle);
+        if (!active || !hydrated) return;
+        workingJob = hydrated.job;
+        engineCache = hydrated.engineCache;
+        setJobs((prev) =>
+          prev.map((j) =>
+            j.job_id === workingJob.job_id
+              ? {
+                  ...j,
+                  aligned_before_url: workingJob.aligned_before_url,
+                  trimmed_sticker_url: workingJob.trimmed_sticker_url,
+                  full_res_alpha_url: workingJob.full_res_alpha_url,
+                  cleanByStyle: workingJob.cleanByStyle,
+                  previewByStyle: workingJob.previewByStyle
+                }
+              : j
+          )
+        );
+        setSelectedJob(workingJob);
         return;
       }
-      if (!selectedJob._engineCache) return;
+
+      engineLruCacheRef.current.pin(workingJob.job_id);
+      if (workingJob.previewByStyle?.[backdropStyle] && workingJob.cleanByStyle?.[backdropStyle]) {
+        return;
+      }
 
       const rendered = await renderSingleEnvironmentComposite(
-        selectedJob._engineCache,
+        engineCache,
         backdropStyle,
         watermarkText,
         watermarkFont
       );
       if (!active) return;
 
+      if (rendered.cleanUrl) trackUrl(rendered.cleanUrl);
+      if (rendered.previewUrl) trackUrl(rendered.previewUrl);
+
       setJobs((prev) =>
         prev.map((j) =>
-          j.job_id === selectedJob.job_id
+          j.job_id === workingJob.job_id
             ? {
                 ...j,
                 cleanByStyle: { ...j.cleanByStyle, [backdropStyle]: rendered.cleanUrl },
@@ -1305,9 +1620,10 @@ export default function App() {
         )
       );
       setSelectedJob((prev) =>
-        prev && prev.job_id === selectedJob.job_id
+        prev && prev.job_id === workingJob.job_id
           ? {
               ...prev,
+              _engineCache: engineCache,
               cleanByStyle: { ...prev.cleanByStyle, [backdropStyle]: rendered.cleanUrl },
               previewByStyle: { ...prev.previewByStyle, [backdropStyle]: rendered.previewUrl }
             }
@@ -1318,7 +1634,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [selectedJob, backdropStyle, watermarkText, watermarkFont]);
+  }, [selectedJob, backdropStyle, watermarkText, watermarkFont, hydrateJobEngine, trackUrl]);
 
   // Sync Manual Edge Refiner Canvas whenever in 'refine' mode or parameters change
   const renderRefinerPreviewCanvas = useCallback(() => {
@@ -1540,31 +1856,53 @@ export default function App() {
       watermarkFont
     );
 
+    if (built.engineCache) {
+      engineLruCacheRef.current.set(selectedJob.job_id, built.engineCache);
+      engineLruCacheRef.current.pin(selectedJob.job_id);
+    }
+    if (built.trimmedStickerUrl) trackUrl(built.trimmedStickerUrl);
+    if (built.fullResAlphaPngUrl) trackUrl(built.fullResAlphaPngUrl);
+    if (built.cleanByStyle?.[backdropStyle]) trackUrl(built.cleanByStyle[backdropStyle]);
+    if (built.previewByStyle?.[backdropStyle]) trackUrl(built.previewByStyle[backdropStyle]);
+
     const updatedJob = {
       ...selectedJob,
       _engineCache: built.engineCache,
+      _alphaMaskBlob: built.alphaMaskBlob || selectedJob._alphaMaskBlob,
+      _maskDims: built.maskDims || selectedJob._maskDims,
       trimmed_sticker_url: built.trimmedStickerUrl,
       full_res_alpha_url: built.fullResAlphaPngUrl,
-      svg_markup: built.svgMarkup,
+      svg_markup: null,
       cleanByStyle: built.cleanByStyle,
       previewByStyle: built.previewByStyle
     };
 
-    setJobs((prev) => prev.map((j) => (j.job_id === updatedJob.job_id ? updatedJob : j)));
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.job_id === updatedJob.job_id
+          ? {
+              ...updatedJob,
+              _engineCache: null
+            }
+          : j
+      )
+    );
     setSelectedJob(updatedJob);
     setMaskHistoryInfo((info) => ({ ...info, dirty: false }));
     setStageMode('compare');
   };
 
-  // Process a single uploaded entry (used by both batch loop and single-item retry)
-  const processSingleJobEntry = async (entry, idxLabel = '') => {
+  // Process a single uploaded entry (used by both bounded batch queue and single-item retry)
+  const processSingleJobEntry = async (entry, idxLabel = '', isLightweightBatch = false) => {
     const t0 = performance.now();
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.job_id === entry.job_id ? { ...j, status: 'processing', error_reason: null } : j
-      )
-    );
-    await yieldToMain();
+    if (!isLightweightBatch) {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.job_id === entry.job_id ? { ...j, status: 'processing', error_reason: null } : j
+        )
+      );
+      await yieldToMain();
+    }
 
     const file = entry.file;
     if (!file || file.size === 0) {
@@ -1583,56 +1921,89 @@ export default function App() {
         ...entry,
         status: 'completed',
         is_duplicate: true,
-        _engineCache: canon._engineCache,
+        _engineCache: null,
+        _alphaMaskBlob: canon._alphaMaskBlob,
+        _maskDims: canon._maskDims,
         model_used: `Cached SHA-256 Match (${canon.original_filename})`,
-        aligned_before_url: canon.aligned_before_url,
-        trimmed_sticker_url: canon.trimmed_sticker_url,
-        full_res_alpha_url: canon.full_res_alpha_url,
-        svg_markup: canon.svg_markup,
-        cleanByStyle: { ...canon.cleanByStyle },
-        previewByStyle: { ...canon.previewByStyle },
+        thumb_url: canon.thumb_url || entry.thumb_url,
+        aligned_before_url: null,
+        trimmed_sticker_url: null,
+        full_res_alpha_url: null,
+        svg_markup: null,
+        cleanByStyle: {},
+        previewByStyle: {},
         processing_time: '0.01'
       };
       setJobs((prev) => prev.map((j) => (j.job_id === entry.job_id ? skippedJob : j)));
       return skippedJob;
     }
 
-    const cutoutBlob = await segmentSubjectPermissive(file, (stage, current, total) => {
-      const pct = total > 0 ? Math.round((current / total) * 100) : 50;
-      setProgressMsg(`${stage} ${idxLabel} ${entry.original_filename} — ${pct}%`);
-    });
+    const maskData = await segmentSubjectToMaskData(
+      file,
+      (stage, current, total) => {
+        const pct = total > 0 ? Math.round((current / total) * 100) : 50;
+        throttledProgressRef.current?.(`${stage} ${idxLabel} ${entry.original_filename} — ${pct}%`);
+      },
+      BATCH_PIPELINE_CONFIG.maxWorkingDimension
+    );
 
     const built = await buildSubjectAndActiveBackdrop(
-      file,
-      cutoutBlob,
+      null,
+      null,
       polishIntensity,
       watermarkText,
       backdropStyle,
       null,
       null,
-      watermarkFont
+      watermarkFont,
+      maskData,
+      isLightweightBatch
     );
 
+    if (built.compactThumbUrl) trackUrl(built.compactThumbUrl);
+    if (built.alignedBeforeUrl) trackUrl(built.alignedBeforeUrl);
+    if (built.trimmedStickerUrl) trackUrl(built.trimmedStickerUrl);
+    if (built.fullResAlphaPngUrl) trackUrl(built.fullResAlphaPngUrl);
+    if (built.cleanByStyle?.[backdropStyle]) trackUrl(built.cleanByStyle[backdropStyle]);
+    if (built.previewByStyle?.[backdropStyle]) trackUrl(built.previewByStyle[backdropStyle]);
+
+    if (built.engineCache) {
+      engineLruCacheRef.current.set(entry.job_id, built.engineCache);
+    }
+
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
-    const completedJob = {
+    const completedJobForList = {
       ...entry,
       status: 'completed',
-      _engineCache: built.engineCache,
+      _engineCache: null,
+      _alphaMaskBlob: built.alphaMaskBlob,
+      _maskDims: built.maskDims,
+      thumb_url: built.compactThumbUrl || entry.thumb_url,
       aligned_before_url: built.alignedBeforeUrl,
       trimmed_sticker_url: built.trimmedStickerUrl,
       full_res_alpha_url: built.fullResAlphaPngUrl,
-      svg_markup: built.svgMarkup,
-      cleanByStyle: built.cleanByStyle,
-      previewByStyle: built.previewByStyle,
+      svg_markup: null,
+      cleanByStyle: built.cleanByStyle || {},
+      previewByStyle: built.previewByStyle || {},
       processing_time: elapsedSec
     };
 
-    seenHashesRef.current.set(sha256, completedJob);
-    setJobs((prev) => prev.map((j) => (j.job_id === entry.job_id ? completedJob : j)));
-    return completedJob;
+    // Store only lightweight dedup record (never retain _engineCache or base64 strings!)
+    seenHashesRef.current.set(sha256, {
+      original_filename: entry.original_filename,
+      _alphaMaskBlob: built.alphaMaskBlob,
+      _maskDims: built.maskDims,
+      thumb_url: completedJobForList.thumb_url
+    });
+
+    setJobs((prev) => prev.map((j) => (j.job_id === entry.job_id ? completedJobForList : j)));
+    return {
+      ...completedJobForList,
+      _engineCache: built.engineCache
+    };
   };
 
-  // Priority 1: Responsive Batch Ingestion with Lightweight Thumbnails, Bounded Concurrency & Stable Usable Preview
+  // Bounded Batch Processing Pipeline: Lightweight Thumbnails, Off-Thread ONNX Worker & LRU Memory Hygiene
   const handleFilesSelected = async (fileList) => {
     const rawFiles = Array.from(fileList || []);
     if (rawFiles.length === 0) return;
@@ -1646,47 +2017,55 @@ export default function App() {
     batchCancelRef.current = false;
     setIsProcessingBatch(true);
 
-    // 1. Immediate local batch acknowledgement (<5ms) — do NOT overwrite selectedJob yet!
+    // 1. Immediate local batch acknowledgement (<5ms) — do NOT mount full-res Blob URLs in Contact Sheet!
     const batchId = Date.now();
-    const initialEntries = rawFiles.map((file, idx) => {
-      const origUrl = trackUrl(URL.createObjectURL(file));
-      return {
-        job_id: `job_${batchId}_${idx}`,
-        file,
-        original_filename: file.name,
-        title: file.name.replace(/\.[^/.]+$/, ''),
-        dimensions: 'QUEUED',
-        subtitle: 'Queued for background removal & studio environment compositing',
-        pack_name: packCategory,
-        original_url: origUrl,
-        thumb_url: origUrl,
-        aligned_before_url: null,
-        trimmed_sticker_url: null,
-        full_res_alpha_url: null,
-        svg_markup: null,
-        cleanByStyle: null,
-        previewByStyle: null,
-        status: 'queued',
-        is_showcase: false,
-        model_used: 'Permissive MIT ONNX Engine',
-        processing_time: null
-      };
-    });
+    const initialEntries = rawFiles.map((file, idx) => ({
+      job_id: `job_${batchId}_${idx}`,
+      file,
+      original_filename: file.name,
+      title: file.name.replace(/\.[^/.]+$/, ''),
+      dimensions: 'QUEUED',
+      subtitle: 'Queued for background removal & studio environment compositing',
+      pack_name: packCategory,
+      original_url: null,
+      thumb_url: null,
+      aligned_before_url: null,
+      trimmed_sticker_url: null,
+      full_res_alpha_url: null,
+      svg_markup: null,
+      cleanByStyle: {},
+      previewByStyle: {},
+      status: 'queued',
+      is_showcase: false,
+      model_used: 'Off-Thread MIT ONNX Engine',
+      processing_time: null
+    }));
 
     setJobs((prev) => [...initialEntries, ...prev]);
     triggerInstructionalEvent('after_import', true);
     const ingestionLatencyMs = Math.round(performance.now() - tBatchStart);
-    setProgressMsg(`Acknowledged ${initialEntries.length} file(s) in ${ingestionLatencyMs}ms — generating thumbnails...`);
+    throttledProgressRef.current?.(
+      `Acknowledged ${initialEntries.length} file(s) in ${ingestionLatencyMs}ms — generating thumbnails...`,
+      true
+    );
     await yieldToMain();
 
-    // 2. Generate lightweight 320px thumbnails & validate headers before heavy ONNX segmentation
+    // 2. Bounded thumbnail generation (concurrency = 2) with chunked React state flushes
     let firstThumbnailMs = null;
     const validQueue = [];
     let failedCount = 0;
+    const pendingThumbUpdates = new Map();
 
-    for (let i = 0; i < initialEntries.length; i++) {
-      const entry = initialEntries[i];
-      try {
+    const flushThumbUpdates = () => {
+      if (pendingThumbUpdates.size === 0) return;
+      const batchMap = new Map(pendingThumbUpdates);
+      pendingThumbUpdates.clear();
+      setJobs((prev) => prev.map((j) => (batchMap.has(j.job_id) ? batchMap.get(j.job_id) : j)));
+    };
+
+    await runBoundedQueue(
+      initialEntries,
+      async (entry) => {
         if (!/\.(png|jpe?g|webp|bmp|gif|avif|heic|heif)$/i.test(entry.file.name)) {
           throw new Error('Unsupported file extension.');
         }
@@ -1701,57 +2080,80 @@ export default function App() {
           dimensions: `${width}×${height}`
         };
         validQueue.push(updatedEntry);
-        setJobs((prev) => prev.map((j) => (j.job_id === entry.job_id ? updatedEntry : j)));
-      } catch (thumbErr) {
-        failedCount++;
-        const failedEntry = {
-          ...entry,
-          status: 'failed',
-          dimensions: 'INVALID',
-          error_reason: thumbErr.message || 'Corrupt or unsupported image'
-        };
-        setJobs((prev) => prev.map((j) => (j.job_id === entry.job_id ? failedEntry : j)));
+        pendingThumbUpdates.set(entry.job_id, updatedEntry);
+        if (pendingThumbUpdates.size >= BATCH_PIPELINE_CONFIG.thumbnailBatchFlushSize) {
+          flushThumbUpdates();
+          await yieldToMain();
+        }
+      },
+      {
+        concurrency: BATCH_PIPELINE_CONFIG.thumbnailConcurrency,
+        shouldCancel: () => batchCancelRef.current,
+        onItemError: (thumbErr, entry) => {
+          failedCount++;
+          pendingThumbUpdates.set(entry.job_id, {
+            ...entry,
+            status: 'failed',
+            dimensions: 'INVALID',
+            error_reason: thumbErr.message || 'Corrupt or unsupported image'
+          });
+        }
       }
-    }
+    );
+    flushThumbUpdates();
 
-    // 3. Process valid queue sequentially (bounded concurrency = 1 for WASM ONNX stability)
+    // 3. Bounded off-thread ONNX queue (concurrency = 1 for deterministic WASM memory ceiling)
+    // First item hydrates fully for immediate stage display; remaining batch items use lightweight mode
     let firstCompletedSelected = false;
     let completedCount = 0;
+    const isMultiImageBatch = validQueue.length > 1;
 
-    for (let i = 0; i < validQueue.length; i++) {
-      const entry = validQueue[i];
-      if (batchCancelRef.current) {
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.job_id === entry.job_id && j.status === 'queued'
-              ? { ...j, status: 'cancelled', error_reason: 'Cancelled by user' }
-              : j
-          )
+    await runBoundedQueue(
+      validQueue,
+      async (entry, idx) => {
+        const useLightweight = isMultiImageBatch && firstCompletedSelected;
+        const doneJob = await processSingleJobEntry(
+          entry,
+          `(${idx + 1}/${validQueue.length})`,
+          useLightweight
         );
-        continue;
-      }
-
-      try {
-        const doneJob = await processSingleJobEntry(entry, `(${i + 1}/${validQueue.length})`);
         completedCount++;
-        // Only switch selectedJob once the FIRST valid uploaded image is ready!
         if (!firstCompletedSelected && doneJob) {
           firstCompletedSelected = true;
+          engineLruCacheRef.current.pin(doneJob.job_id);
           setSelectedJob(doneJob);
           triggerInstructionalEvent('after_first_transform', true);
         }
-      } catch (err) {
-        failedCount++;
-        console.error('Batch item processing error:', err);
-        setJobs((prev) =>
-          prev.map((j) =>
-            j.job_id === entry.job_id
-              ? { ...j, status: 'failed', error_reason: err.message || 'Processing failed' }
-              : j
-          )
-        );
+        await yieldToMain();
+      },
+      {
+        concurrency: BATCH_PIPELINE_CONFIG.inferenceConcurrency,
+        shouldCancel: () => batchCancelRef.current,
+        onItemError: (err, entry) => {
+          failedCount++;
+          console.error('Batch item processing error:', err);
+          setJobs((prev) =>
+            prev.map((j) =>
+              j.job_id === entry.job_id
+                ? { ...j, status: 'failed', error_reason: err.message || 'Processing failed' }
+                : j
+            )
+          );
+        }
       }
+    );
+
+    if (batchCancelRef.current) {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.status === 'queued'
+            ? { ...j, status: 'cancelled', error_reason: 'Cancelled by user' }
+            : j
+        )
+      );
     }
+
+    throttledProgressRef.current?.cancel?.();
 
     const totalProcessingMs = Math.round(performance.now() - tBatchStart);
     const heapMB =
@@ -1807,6 +2209,11 @@ export default function App() {
 
   const handleRemoveJob = (job, e) => {
     if (e) e.stopPropagation();
+    engineLruCacheRef.current.delete(job.job_id);
+    if (job.thumb_url) revokeObjectUrlSafe(job.thumb_url);
+    if (job.aligned_before_url) revokeObjectUrlSafe(job.aligned_before_url);
+    if (job.trimmed_sticker_url) revokeObjectUrlSafe(job.trimmed_sticker_url);
+    if (job.full_res_alpha_url) revokeObjectUrlSafe(job.full_res_alpha_url);
     setJobs((prev) => {
       const next = prev.filter((j) => j.job_id !== job.job_id);
       if (selectedJob?.job_id === job.job_id) {
@@ -1889,8 +2296,8 @@ export default function App() {
     });
   };
 
-  const downloadSingleSvg = (job) => {
-    if (!job?.svg_markup) return false;
+  const downloadSingleSvg = async (job) => {
+    if (!job || job.status !== 'completed') return false;
     const base = job.original_filename.replace(/\.[^/.]+$/, '');
     const filename = `${base}_vector_clipped.svg`;
     return executeGuardedExport({
@@ -1898,8 +2305,15 @@ export default function App() {
       isBatch: false,
       jobId: job.job_id,
       filename,
-      onApproved: () => {
-        const blob = new Blob([job.svg_markup], { type: 'image/svg+xml;charset=utf-8' });
+      onApproved: async () => {
+        let markup = job.svg_markup;
+        if (!markup) {
+          const hydrated = await hydrateJobEngine(job, backdropStyle);
+          const cache = hydrated?.engineCache || job._engineCache;
+          markup = buildSvgMarkupFromEngineCache(cache);
+        }
+        if (!markup) return;
+        const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' });
         const url = URL.createObjectURL(blob);
         triggerRawBrowserDownload(url, filename);
         setTimeout(() => URL.revokeObjectURL(url), 4000);
@@ -1908,7 +2322,7 @@ export default function App() {
   };
 
   const downloadSvgPackZip = async () => {
-    const completed = jobs.filter((j) => j.status === 'completed' && j.svg_markup);
+    const completed = jobs.filter((j) => j.status === 'completed');
     if (completed.length === 0) return false;
 
     const packFolderName = (packCategory || 'CleanSnap_Studio_Pack').replace(/[^a-z0-9_-]/gi, '_');
@@ -1920,15 +2334,41 @@ export default function App() {
       jobId: 'batch_zip_vault',
       filename,
       onApproved: async () => {
-        const zip = new JSZip();
-        completed.forEach((job, idx) => {
-          const base = job.original_filename.replace(/\.[^/.]+$/, '');
-          zip.file(`${packFolderName}/${base}_${String(idx + 1).padStart(2, '0')}.svg`, job.svg_markup);
-        });
-        const content = await zip.generateAsync({ type: 'blob' });
-        const url = URL.createObjectURL(content);
-        triggerRawBrowserDownload(url, filename);
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        setIsProcessingBatch(true);
+        try {
+          const zip = new JSZip();
+          // Incremental streaming: hydrate & trace 1 asset at a time, then release via LRU before next
+          for (let idx = 0; idx < completed.length; idx++) {
+            const job = completed[idx];
+            throttledProgressRef.current?.(
+              `Packaging Vector .SVG (${idx + 1}/${completed.length}) — ${job.original_filename}`
+            );
+            let markup = job.svg_markup;
+            if (!markup) {
+              const hydrated = await hydrateJobEngine(job, backdropStyle);
+              const cache = hydrated?.engineCache || job._engineCache;
+              markup = buildSvgMarkupFromEngineCache(cache);
+            }
+            if (markup) {
+              const base = job.original_filename.replace(/\.[^/.]+$/, '');
+              zip.file(`${packFolderName}/${base}_${String(idx + 1).padStart(2, '0')}.svg`, markup);
+            }
+            await yieldToMain();
+          }
+          throttledProgressRef.current?.('Compressing .ZIP archive...', true);
+          const content = await zip.generateAsync({
+            type: 'blob',
+            compression: 'DEFLATE',
+            compressionOptions: { level: 6 }
+          });
+          const url = URL.createObjectURL(content);
+          triggerRawBrowserDownload(url, filename);
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+        } finally {
+          throttledProgressRef.current?.cancel?.();
+          setProgressMsg('');
+          setIsProcessingBatch(false);
+        }
       }
     });
   };
@@ -4002,13 +4442,31 @@ export default function App() {
                     className={`contact-card ${isSelected ? 'selected' : ''} status-${job.status}`}
                   >
                     <div className="contact-thumb-wrap" onContextMenu={(e) => e.preventDefault()}>
-                      <img
-                        src={thumbSrc}
-                        alt={job.title || job.original_filename}
-                        loading="lazy"
-                        draggable={false}
-                        onContextMenu={(e) => e.preventDefault()}
-                      />
+                      {thumbSrc ? (
+                        <img
+                          src={thumbSrc}
+                          alt={job.title || job.original_filename}
+                          loading="lazy"
+                          draggable={false}
+                          onContextMenu={(e) => e.preventDefault()}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: '100%',
+                            height: '100%',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            background: 'rgba(15, 18, 28, 0.9)',
+                            color: 'var(--text-secondary)',
+                            fontSize: '11px',
+                            fontFamily: 'var(--font-mono)'
+                          }}
+                        >
+                          QUEUED…
+                        </div>
+                      )}
                       <span className="contact-badge">{job.dimensions || `0${idx + 1}`}</span>
                       <span className={`contact-status-pill ${job.status}`}>
                         {job.status === 'completed'
@@ -5212,7 +5670,7 @@ export default function App() {
                     }}
                   >
                     <img
-                      src={job.previewByStyle?.[backdropStyle] || job.trimmed_sticker_url}
+                      src={job.previewByStyle?.[backdropStyle] || job.thumb_url || job.trimmed_sticker_url}
                       alt={job.original_filename}
                       draggable={false}
                       onContextMenu={(e) => e.preventDefault()}
@@ -5236,9 +5694,14 @@ export default function App() {
                       type="button"
                       className="btn-secondary"
                       style={{ flex: 1, padding: '8px 10px', fontSize: '12px' }}
-                      onClick={() => {
+                      onClick={async () => {
                         const base = job.original_filename.replace(/\.[^/.]+$/, '');
-                        downloadImage(job.full_res_alpha_url || job.trimmed_sticker_url, `${base}_alpha.png`);
+                        let alphaUrl = job.full_res_alpha_url || job.trimmed_sticker_url;
+                        if (!alphaUrl) {
+                          const hydrated = await hydrateJobEngine(job, backdropStyle);
+                          alphaUrl = hydrated?.job?.full_res_alpha_url || hydrated?.job?.trimmed_sticker_url;
+                        }
+                        if (alphaUrl) downloadImage(alphaUrl, `${base}_alpha.png`, 'png');
                       }}
                     >
                       <Download size={13} /> Alpha .PNG
