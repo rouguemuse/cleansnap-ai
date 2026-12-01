@@ -1075,6 +1075,108 @@ async function buildSubjectAndActiveBackdrop(
   };
 }
 
+/**
+ * Memoized Contact Sheet Card — prevents 40–100 unselected thumbnails from re-rendering
+ * or remounting during selection changes, hover updates, or Before/After slider drags.
+ */
+const ContactCard = React.memo(function ContactCard({
+  job,
+  index,
+  isSelected,
+  backdropStyle,
+  onSelect,
+  onRetry,
+  onRemove
+}) {
+  const thumbSrc =
+    job.previewByStyle?.[backdropStyle] ||
+    job.previewByStyle?.corkboard ||
+    job.thumb_url ||
+    job.original_url;
+
+  return (
+    <div
+      data-testid={`contact-card-${job.job_id}`}
+      onClick={() => {
+        if (job.status === 'completed') {
+          onSelect(job);
+        }
+      }}
+      className={`contact-card ${isSelected ? 'selected' : ''} status-${job.status}`}
+    >
+      <div className="contact-thumb-wrap" onContextMenu={(e) => e.preventDefault()}>
+        {thumbSrc ? (
+          <img
+            src={thumbSrc}
+            alt={job.title || job.original_filename}
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        ) : (
+          <div
+            style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: 'rgba(15, 18, 28, 0.9)',
+              color: 'var(--text-secondary)',
+              fontSize: '11px',
+              fontFamily: 'var(--font-mono)'
+            }}
+          >
+            QUEUED…
+          </div>
+        )}
+        <span className="contact-badge">{job.dimensions || `0${index + 1}`}</span>
+        <span className={`contact-status-pill ${job.status}`}>
+          {job.status === 'completed'
+            ? job.processing_time
+              ? `${job.processing_time}s`
+              : 'READY'
+            : job.status.toUpperCase()}
+        </span>
+      </div>
+      <div className="contact-meta">
+        <span className="contact-name" title={job.original_filename}>
+          {job.title || job.original_filename}
+        </span>
+        <span className="contact-index">{String(index + 1).padStart(2, '0')}</span>
+      </div>
+      {(job.status === 'failed' || job.status === 'cancelled') && (
+        <div className="contact-error-bar">
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {job.error_reason || 'Failed'}
+          </span>
+          <div style={{ display: 'flex', gap: '4px' }}>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: '2px 6px', fontSize: '10px' }}
+              onClick={(e) => onRetry(job, e)}
+              title="Retry Processing"
+            >
+              <RefreshCw size={10} /> Retry
+            </button>
+            <button
+              type="button"
+              className="btn-danger"
+              style={{ padding: '2px 6px', fontSize: '10px' }}
+              onClick={(e) => onRemove(job, e)}
+              title="Remove Item"
+            >
+              <Trash2 size={10} />
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
 export default function App() {
   const [activeTab, setActiveTab] = useState(() => {
     try {
@@ -2207,7 +2309,11 @@ export default function App() {
     }
   };
 
-  const handleRemoveJob = (job, e) => {
+  const handleSelectContactCard = useCallback((job) => {
+    setSelectedJob(job);
+  }, []);
+
+  const handleRemoveJob = useCallback((job, e) => {
     if (e) e.stopPropagation();
     engineLruCacheRef.current.delete(job.job_id);
     if (job.thumb_url) revokeObjectUrlSafe(job.thumb_url);
@@ -2216,13 +2322,14 @@ export default function App() {
     if (job.full_res_alpha_url) revokeObjectUrlSafe(job.full_res_alpha_url);
     setJobs((prev) => {
       const next = prev.filter((j) => j.job_id !== job.job_id);
-      if (selectedJob?.job_id === job.job_id) {
+      setSelectedJob((cur) => {
+        if (cur?.job_id !== job.job_id) return cur;
         const nextReady = next.find((j) => j.status === 'completed');
-        setSelectedJob(nextReady || next[0] || null);
-      }
+        return nextReady || next[0] || null;
+      });
       return next;
     });
-  };
+  }, []);
 
   const triggerRawBrowserDownload = (dataUrl, filename) => {
     if (!dataUrl) return;
@@ -4423,97 +4530,18 @@ export default function App() {
             </div>
 
             <div className="filmstrip-grid">
-              {visibleFilmstripJobs.map((job, idx) => {
-                const isSelected = selectedJob?.job_id === job.job_id;
-                const thumbSrc =
-                  job.previewByStyle?.[backdropStyle] ||
-                  job.previewByStyle?.corkboard ||
-                  job.thumb_url ||
-                  job.original_url;
-                return (
-                  <div
-                    key={job.job_id}
-                    data-testid={`contact-card-${job.job_id}`}
-                    onClick={() => {
-                      if (job.status === 'completed') {
-                        setSelectedJob(job);
-                      }
-                    }}
-                    className={`contact-card ${isSelected ? 'selected' : ''} status-${job.status}`}
-                  >
-                    <div className="contact-thumb-wrap" onContextMenu={(e) => e.preventDefault()}>
-                      {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt={job.title || job.original_filename}
-                          loading="lazy"
-                          draggable={false}
-                          onContextMenu={(e) => e.preventDefault()}
-                        />
-                      ) : (
-                        <div
-                          style={{
-                            width: '100%',
-                            height: '100%',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            background: 'rgba(15, 18, 28, 0.9)',
-                            color: 'var(--text-secondary)',
-                            fontSize: '11px',
-                            fontFamily: 'var(--font-mono)'
-                          }}
-                        >
-                          QUEUED…
-                        </div>
-                      )}
-                      <span className="contact-badge">{job.dimensions || `0${idx + 1}`}</span>
-                      <span className={`contact-status-pill ${job.status}`}>
-                        {job.status === 'completed'
-                          ? job.processing_time
-                            ? `${job.processing_time}s`
-                            : 'READY'
-                          : job.status.toUpperCase()}
-                      </span>
-                    </div>
-                    <div className="contact-meta">
-                      <span className="contact-name" title={job.original_filename}>
-                        {job.title || job.original_filename}
-                      </span>
-                      <span className="contact-index">
-                        {String(idx + 1).padStart(2, '0')}
-                      </span>
-                    </div>
-                    {(job.status === 'failed' || job.status === 'cancelled') && (
-                      <div className="contact-error-bar">
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {job.error_reason || 'Failed'}
-                        </span>
-                        <div style={{ display: 'flex', gap: '4px' }}>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            style={{ padding: '2px 6px', fontSize: '10px' }}
-                            onClick={(e) => handleRetryJob(job, e)}
-                            title="Retry Processing"
-                          >
-                            <RefreshCw size={10} /> Retry
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-danger"
-                            style={{ padding: '2px 6px', fontSize: '10px' }}
-                            onClick={(e) => handleRemoveJob(job, e)}
-                            title="Remove Item"
-                          >
-                            <Trash2 size={10} />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {visibleFilmstripJobs.map((job, idx) => (
+                <ContactCard
+                  key={job.job_id}
+                  job={job}
+                  index={idx}
+                  isSelected={selectedJob?.job_id === job.job_id}
+                  backdropStyle={backdropStyle}
+                  onSelect={handleSelectContactCard}
+                  onRetry={handleRetryJob}
+                  onRemove={handleRemoveJob}
+                />
+              ))}
             </div>
           </section>
 
@@ -4544,15 +4572,25 @@ export default function App() {
                     >
                       <Upload size={13} /> Add Photos
                     </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => folderInputRef.current?.click()}
-                      disabled={isProcessingBatch}
-                      style={{ padding: '6px 10px', fontSize: '12px' }}
-                    >
-                      <Folder size={13} /> Folder
-                    </button>
+                    {isProcessingBatch ? (
+                      <button
+                        type="button"
+                        className="btn-danger"
+                        onClick={handleCancelBatch}
+                        style={{ padding: '6px 10px', fontSize: '12px' }}
+                      >
+                        <XCircle size={13} /> Cancel
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => folderInputRef.current?.click()}
+                        style={{ padding: '6px 10px', fontSize: '12px' }}
+                      >
+                        <Folder size={13} /> Folder
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -4570,7 +4608,18 @@ export default function App() {
                   <div className="dropzone-icon-ring">
                     <Sparkles size={18} />
                   </div>
-                  <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--text-primary)' }}>
+                  <div
+                    title={isProcessingBatch ? progressMsg : 'Drop Photos Here or Click to Browse'}
+                    style={{
+                      fontWeight: 600,
+                      fontSize: '14px',
+                      color: 'var(--text-primary)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      maxWidth: '100%'
+                    }}
+                  >
                     {isProcessingBatch
                       ? progressMsg || 'Processing Batch...'
                       : 'Drop Photos Here or Click to Browse'}
@@ -4579,17 +4628,6 @@ export default function App() {
                     Supports single or batch uploads (.PNG, .JPG, .WEBP) with instant thumbnails
                   </div>
                 </div>
-
-                {isProcessingBatch && (
-                  <button
-                    type="button"
-                    className="btn-danger"
-                    onClick={handleCancelBatch}
-                    style={{ width: '100%', padding: '7px 12px', fontSize: '12px' }}
-                  >
-                    <XCircle size={14} /> Cancel Remaining Batch
-                  </button>
-                )}
 
                 {batchStats && (
                   <div
@@ -4993,7 +5031,7 @@ export default function App() {
                       ? 'MANUAL EDGE REFINEMENT WORKSPACE'
                       : `ENVIRONMENT COMPOSITOR (${activeBackdropInfo.index} / 11)`}
                   </span>
-                  <h2 className="card-title">
+                  <h2 className="card-title stage-card-title" title={selectedJob?.title || 'Select an Asset'}>
                     {selectedJob?.title || 'Select an Asset'} —{' '}
                     <span style={{ color: 'var(--gold)' }}>
                       {stageMode === 'refine' ? 'Refine Cutout Mask' : activeBackdropInfo.label}
@@ -5468,8 +5506,8 @@ export default function App() {
                     </button>
                   </div>
                 </div>
-              ) : selectedJob && activePreviewUrl ? (
-                /* MODE B: BEFORE / AFTER SPLIT COMPARISON STAGE */
+              ) : selectedJob && (activePreviewUrl || selectedJob.thumb_url || selectedJob.trimmed_sticker_url) ? (
+                /* MODE B: BEFORE / AFTER SPLIT COMPARISON STAGE (stays mounted during on-demand hydration — zero flicker!) */
                 <>
                   <div className="slider-stage-frame">
                     <div
@@ -5501,17 +5539,24 @@ export default function App() {
                     >
                       {/* AFTER Layer */}
                       <img
-                        src={activePreviewUrl}
+                        src={activePreviewUrl || selectedJob.thumb_url || selectedJob.trimmed_sticker_url}
                         alt={`AFTER: ${activeBackdropInfo.label}`}
                         className="slider-img"
+                        decoding="async"
                         draggable={false}
                       />
 
                       {/* BEFORE Layer: Identical 1448x1086 4:3 coordinate space clipped at sliderPos% */}
                       <img
-                        src={selectedJob.aligned_before_url || selectedJob.original_url}
+                        src={
+                          selectedJob.aligned_before_url ||
+                          selectedJob.original_url ||
+                          activePreviewUrl ||
+                          selectedJob.thumb_url
+                        }
                         alt="BEFORE: Original Source"
                         className="slider-img"
+                        decoding="async"
                         draggable={false}
                         style={{
                           clipPath: `inset(0 ${100 - sliderPos}% 0 0)`
@@ -5520,7 +5565,9 @@ export default function App() {
 
                       <span className="stage-pill before">ORIGINAL SOURCE</span>
                       <span className="stage-pill after">
-                        {activeBackdropInfo.index} · {activeBackdropInfo.shortLabel}
+                        {activePreviewUrl
+                          ? `${activeBackdropInfo.index} · ${activeBackdropInfo.shortLabel}`
+                          : 'RENDERING FULL-RES…'}
                       </span>
 
                       <div
